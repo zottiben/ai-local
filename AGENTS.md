@@ -140,6 +140,14 @@ could not tell a binary it failed to run from a machine with no card. Resolve th
 Reproduce a service's view with
 `env -i HOME=$HOME PATH=/usr/bin:/bin:/usr/sbin:/sbin ailocal budget`.
 
+**Nothing a service needs while it runs may live in macOS's `TMPDIR`.** `dirhelper`
+deletes every file there not changed for three days, at 03:35 each night, and reading
+one does not count. The running-instance record was kept there and vanished under a
+model service that had run since the Tuesday: `ps` said nothing was running, and the
+gateway, starting the model it could not see, answered every request with "already in
+use". `serve::state_path` is beside the config now, and `Instance::boot` stops a record
+that outlives a reboot from naming a pid that is someone else's.
+
 ### 6. Root steps go to the user, and Arch is never partially upgraded
 `sudo` needs a password, so the agent cannot install packages. Hand the user an exact
 command. It always syncs first:

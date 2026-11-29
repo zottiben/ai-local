@@ -11,7 +11,7 @@
 //! Only one model runs at a time. With ~13 GB of usable budget a second model is not
 //! coexistence, it is eviction, so that is what it does.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -98,6 +98,16 @@ pub struct Instance {
     /// as this one's would be wrong.
     #[serde(default)]
     pub log: Option<PathBuf>,
+
+    /// The boot of the machine it was started in.
+    ///
+    /// The record is kept where nothing clears it, so it can outlive a reboot, after
+    /// which its pid may be some other process's: taken on trust, it would show a
+    /// server that is not there, and the next launch would evict - kill - whatever has
+    /// that pid now. `None` when the boot could not be read, and for a state file
+    /// written before this was recorded, which leaves the pid alone to decide.
+    #[serde(default)]
+    pub boot: Option<String>,
 }
 
 /// What to assume for a state file written before `reasoning` was recorded.
@@ -155,31 +165,61 @@ pub fn budget_or_estimate() -> Budget {
     budget_for_next_launch().unwrap_or_else(|_| Budget::new(crate::vram_used_mib().unwrap_or(900)))
 }
 
-/// Where the running-instance record lives.
+/// Where the running-instance record lives: beside the config, where nothing clears it
+/// while the server runs.
 ///
-/// `XDG_RUNTIME_DIR` when available, since the state is meaningless across a reboot and
-/// that directory is cleared for us. macOS sets no such variable, and its per-user
-/// `TMPDIR` has the same property, so the fallback is right there rather than a
-/// degradation.
+/// It was kept in [`runtime_dir`] for being cleared at a reboot. But macOS's `dirhelper`
+/// also empties `TMPDIR` of every file not changed for three days, each night at 03:35,
+/// and reading one does not count: a model service started on a Tuesday lost its
+/// record that Saturday while it went on serving, so `ps` showed nothing, and the
+/// gateway, starting the model it could no longer see, found the port taken. A record
+/// that outlives a reboot is told apart by [`Instance::boot`] instead.
 ///
 /// # Errors
-/// If no suitable directory can be determined.
+/// If neither `XDG_CONFIG_HOME` nor `HOME` is set.
 pub fn state_path() -> anyhow::Result<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+    Ok(crate::config::Config::path()?.with_file_name("server.json"))
+}
+
+/// The directory for what describes only this boot: `XDG_RUNTIME_DIR`, or `TMPDIR` on
+/// macOS, which sets no such variable.
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    Ok(dir.join("ailocal/server.json"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ailocal")
 }
 
 /// Where a server started in the background writes its output.
 ///
-/// One file, truncated by each start, beside the state file and for the same reason:
-/// it describes this boot.
+/// One file, truncated by each start, in [`runtime_dir`], since it describes this boot.
 ///
 /// # Errors
 /// If no suitable directory can be determined.
 pub fn log_path() -> anyhow::Result<PathBuf> {
-    Ok(state_path()?.with_file_name("server.log"))
+    Ok(runtime_dir().join("server.log"))
+}
+
+/// This boot of the machine, read once per process.
+fn boot() -> Option<String> {
+    static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT.get_or_init(read_boot).clone()
+}
+
+fn read_boot() -> Option<String> {
+    let id = if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.bootsessionuuid"])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())?
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?
+    };
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 /// Whether a process is still alive.
@@ -204,14 +244,43 @@ fn is_alive(pid: u32) -> bool {
 
 /// The currently running instance, if there is one.
 ///
-/// A record whose process has died is cleaned up rather than reported, so a crashed
-/// server does not leave `ps` lying.
+/// A record whose process has died, or that an earlier boot left, is cleaned up rather
+/// than reported, so a crashed server or a reboot does not leave `ps` lying.
 ///
 /// # Errors
-/// If the state file exists but cannot be read or parsed.
+/// If a state file exists but cannot be read, parsed or copied.
 pub fn running() -> anyhow::Result<Option<Instance>> {
-    let path = state_path()?;
-    let raw = match std::fs::read_to_string(&path) {
+    running_at(
+        &state_path()?,
+        &runtime_dir().join("server.json"),
+        boot().as_deref(),
+    )
+}
+
+/// The instance the record at `path` describes, or failing that the one an older
+/// ailocal kept at `old`, if it is still running in this `boot`.
+///
+/// A server found only at `old` is recorded at `path` too, so that one an older
+/// ailocal started is still seen - and evicted, and stopped - by this one, and is no
+/// longer at the mercy of the sweep. Without that, an update left a model running that
+/// nothing could see, holding the port the next one needs. The original stays for the
+/// older processes still running, such as an open window, which can also start a
+/// model after this one last wrote its own record.
+fn running_at(path: &Path, old: &Path, boot: Option<&str>) -> anyhow::Result<Option<Instance>> {
+    if let Some(instance) = live(path, boot)? {
+        return Ok(Some(instance));
+    }
+    let Some(instance) = live(old, boot)? else {
+        return Ok(None);
+    };
+    write_record(path, &instance)?;
+    Ok(Some(instance))
+}
+
+/// The instance the record at `path` describes, if it is still running in this `boot`.
+/// A record that is not is removed.
+fn live(path: &Path, boot: Option<&str>) -> anyhow::Result<Option<Instance>> {
+    let raw = match std::fs::read_to_string(path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
@@ -219,20 +288,27 @@ pub fn running() -> anyhow::Result<Option<Instance>> {
 
     let instance: Instance =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-    if is_alive(instance.pid) {
+    let this_boot = match (instance.boot.as_deref(), boot) {
+        (Some(then), Some(now)) => then == now,
+        _ => true,
+    };
+    if this_boot && is_alive(instance.pid) {
         Ok(Some(instance))
     } else {
-        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path).ok();
         Ok(None)
     }
 }
 
 fn record(instance: &Instance) -> anyhow::Result<()> {
-    let path = state_path()?;
+    write_record(&state_path()?, instance)
+}
+
+fn write_record(path: &Path, instance: &Instance) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(instance)?)
+    std::fs::write(path, serde_json::to_string_pretty(instance)?)
         .with_context(|| format!("writing {}", path.display()))
 }
 
@@ -652,6 +728,7 @@ fn spawn(
         reasoning: opts.reasoning.clone(),
         sampling,
         log: (stdio == Stdio::LogFile).then(|| log.clone()),
+        boot: boot(),
     };
 
     match await_healthy(&mut child, &instance) {
@@ -749,7 +826,9 @@ fn wait_for_free_port(host: &str, port: u16, wait: Duration) -> anyhow::Result<(
             anyhow::bail!(
                 "{host}:{port} is already in use, so llama-server could not bind it. \
                  A model service that is still starting owns it for a few seconds - \
-                 `ailocal ps` and `ailocal service status` say which."
+                 `ailocal ps` and `ailocal service status` say which. If neither shows \
+                 one, another program holds it: `lsof -nP -iTCP:{port} -sTCP:LISTEN` \
+                 names it."
             );
         }
         std::thread::sleep(WATCHDOG_INTERVAL);
@@ -910,6 +989,7 @@ mod tests {
             reasoning: "auto".into(),
             sampling: None,
             log: None,
+            boot: None,
         }
     }
 
@@ -922,6 +1002,114 @@ mod tests {
         let read: Instance = serde_json::from_value(json).unwrap();
         assert_eq!(read, instance(900));
         assert_eq!(read.log, None);
+    }
+
+    /// macOS deletes what has not changed in `TMPDIR` for three days, so a record kept
+    /// there was gone while its server still ran.
+    #[test]
+    fn the_record_is_kept_where_no_sweep_reaches_it() {
+        let path = state_path().unwrap();
+        assert_eq!(
+            path.parent(),
+            crate::config::Config::path().unwrap().parent()
+        );
+        assert!(
+            !path.starts_with(std::env::temp_dir()),
+            "{}",
+            path.display()
+        );
+    }
+
+    fn record_at(name: &str, instance: &Instance) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ailocal-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, serde_json::to_string(instance).unwrap()).unwrap();
+        path
+    }
+
+    /// After a reboot a pid can be anyone's, and the launch that evicts the recorded
+    /// server would kill it. Only a record from this boot, or one that cannot tell,
+    /// describes a running server.
+    #[test]
+    fn a_record_from_an_earlier_boot_is_not_a_running_server() {
+        let alive = |boot: Option<&str>| Instance {
+            pid: std::process::id(),
+            boot: boot.map(str::to_owned),
+            ..instance(900)
+        };
+        let none = Path::new("/nonexistent/server.json");
+        let path = record_at("earlier.json", &alive(Some("then")));
+        assert_eq!(running_at(&path, none, Some("now")).unwrap(), None);
+        assert!(!path.exists());
+
+        for (recorded, now) in [
+            (Some("now"), Some("now")),
+            (None, Some("now")),
+            (Some("then"), None),
+        ] {
+            let path = record_at("this.json", &alive(recorded));
+            assert_eq!(
+                running_at(&path, none, now).unwrap(),
+                Some(alive(recorded)),
+                "{recorded:?} {now:?}"
+            );
+        }
+    }
+
+    /// A server an older ailocal started is still seen after an update, by this one
+    /// and by the older processes still running - including one such a process starts
+    /// after this one last wrote its own record. A live record this one wrote is never
+    /// replaced by an older one, and an older one whose server is gone is cleared.
+    #[test]
+    fn a_record_an_older_ailocal_kept_is_still_read() {
+        let serving = |pid: u32, desktop_mib: u64| Instance {
+            pid,
+            ..instance(desktop_mib)
+        };
+        let read = |path: &Path| -> Instance {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let mut exited = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        exited.wait().unwrap();
+        let (me, gone) = (std::process::id(), exited.id());
+
+        let old = record_at("old.json", &serving(me, 900));
+        let path = old.with_file_name("new/server.json");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            running_at(&path, &old, None).unwrap(),
+            Some(serving(me, 900))
+        );
+        assert!(old.exists());
+        assert_eq!(read(&path), serving(me, 900));
+
+        let other = record_at("other.json", &serving(me, 100));
+        assert_eq!(
+            running_at(&path, &other, None).unwrap(),
+            Some(serving(me, 900))
+        );
+
+        write_record(&path, &serving(gone, 900)).unwrap();
+        assert_eq!(
+            running_at(&path, &other, None).unwrap(),
+            Some(serving(me, 100))
+        );
+        assert_eq!(read(&path), serving(me, 100));
+
+        std::fs::remove_file(&path).unwrap();
+        let stale = record_at("stale.json", &serving(gone, 900));
+        assert_eq!(running_at(&path, &stale, None).unwrap(), None);
+        assert!(!stale.exists() && !path.exists());
+    }
+
+    #[test]
+    fn the_boot_is_known_on_macos_and_linux() {
+        let boot = boot().expect("no boot id");
+        assert_eq!(read_boot(), Some(boot));
     }
 
     /// Sized from the model, and well under the 8192 MiB default it replaces.
@@ -1099,6 +1287,7 @@ mod tests {
             reasoning: "off".into(),
             sampling: None,
             log: None,
+            boot: None,
         };
 
         let started = Instant::now();
