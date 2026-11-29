@@ -1184,13 +1184,25 @@ mod tests {
         assert_eq!(loopback_for("192.168.1.5"), "192.168.1.5");
     }
 
+    /// A process another test spawns holds a copy of every descriptor this one had
+    /// until its exec completes, close-on-exec or not, so a released port can stay
+    /// bound for a moment: on a Mac whose endpoint security vets each exec, about one
+    /// spawn in three caught a listener that a loop kept binding and dropping.
     #[test]
     fn an_unused_port_is_free() {
         // Port 0 asks the OS for any free port, so this binds and releases one.
         let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
-        assert_eq!(port_status("127.0.0.1", port), PortStatus::Free);
+        let began = std::time::Instant::now();
+        let status = loop {
+            let status = port_status("127.0.0.1", port);
+            if status == PortStatus::Free || began.elapsed() > std::time::Duration::from_secs(2) {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(status, PortStatus::Free);
     }
 
     /// The case that sent a Mac in circles: something else already on the port. It has
